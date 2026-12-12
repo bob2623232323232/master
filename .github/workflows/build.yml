@@ -154,9 +154,12 @@ jobs:
           cat > 'src/main/java/com/sixbell/toppayer/ConfigScreen.java' <<'END_OF_FILE'
           package com.sixbell.toppayer;
 
+          import com.mojang.blaze3d.platform.InputConstants;
+          import net.minecraft.client.KeyMapping;
           import net.minecraft.client.gui.GuiGraphics;
           import net.minecraft.client.gui.components.Button;
           import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.client.input.KeyEvent;
           import net.minecraft.client.input.MouseButtonEvent;
           import net.minecraft.network.chat.Component;
 
@@ -166,6 +169,7 @@ jobs:
               private boolean dragging;
               private double grabX;
               private double grabY;
+              private boolean waitingForKey;
 
               public ConfigScreen() {
                   super(Component.literal("Top Payer settings"));
@@ -174,7 +178,7 @@ jobs:
               @Override
               protected void init() {
                   int mid = width / 2;
-                  int y = height / 2 - 50;
+                  int y = height / 2 - 90;
                   add("Top left", mid - 102, y, 100, () -> place(0, 0));
                   add("Top right", mid + 2, y, 100, () -> place(1, 0));
                   add("Bottom left", mid - 102, y + 24, 100, () -> place(0, 1));
@@ -197,6 +201,11 @@ jobs:
                   add("Reset after: " + time(config.showSeconds), mid - 102, y + 120, 204, () -> {
                       config.showSeconds = nextTime(config.showSeconds);
                       config.topSince = System.currentTimeMillis();
+                      rebuildWidgets();
+                  });
+                  String key = waitingForKey ? "Press a key..." : TopPayer.openKey.getTranslatedKeyMessage().getString();
+                  add("Open key: " + key, mid - 102, y + 168, 204, () -> {
+                      waitingForKey = true;
                       rebuildWidgets();
                   });
                   add("Reset top payer", mid - 102, y + 144, 100, config::reset);
@@ -236,10 +245,24 @@ jobs:
               @Override
               public void render(GuiGraphics g, int mouseX, int mouseY, float delta) {
                   super.render(g, mouseX, mouseY, delta);
-                  g.drawCenteredString(font, "Drag the box to move it", width / 2, height / 2 - 66, 0xFFFFFFFF);
+                  g.drawCenteredString(font, "Drag the box to move it", width / 2, height / 2 - 106, 0xFFFFFFFF);
                   boolean empty = config.topName.isEmpty();
                   String name = empty ? minecraft.getUser().getName() : config.topName;
                   box = Hud.draw(g, config, name, empty ? 1000 : config.topAmount);
+              }
+
+              @Override
+              public boolean keyPressed(KeyEvent event) {
+                  if (!waitingForKey) return super.keyPressed(event);
+                  // Esc cancels and keeps the old key.
+                  if (!event.isEscape()) {
+                      TopPayer.openKey.setKey(InputConstants.getKey(event));
+                      KeyMapping.resetMapping();
+                      minecraft.options.save();
+                  }
+                  waitingForKey = false;
+                  rebuildWidgets();
+                  return true;
               }
 
               @Override
@@ -362,6 +385,7 @@ jobs:
           cat > 'src/main/java/com/sixbell/toppayer/PaymentParser.java' <<'END_OF_FILE'
           package com.sixbell.toppayer;
 
+          import java.util.ArrayList;
           import java.util.List;
           import java.util.Locale;
           import java.util.regex.Matcher;
@@ -374,12 +398,26 @@ jobs:
               private static final String NAME = "(?<name>\\.?[A-Za-z0-9_]{3,16})";
               private static final String AMOUNT = "\\$?(?<amount>\\d[\\d,]*(?:\\.\\d+)?[KkMmBbTt]?)";
 
+              /** Always checked, so an older config file still picks up new formats. */
+              private static final List<String> BUILT_IN = List.of(
+                      "{name} has sent you {amount}",
+                      "{name} sent you {amount}",
+                      "{name} paid you {amount}",
+                      "{amount} has been received from {name}",
+                      "You have received {amount} from {name}",
+                      "You received {amount} from {name}");
+
+              /** An optional "Pay" tag or icon in front of the message. Never a player's name or chat. */
+              private static final String PREFIX = "(?:(?:\\[?Pay(?:ments?)?\\]?|[^A-Za-z0-9_.$:\u00bb<]+)[\\s|:\u00bb>-]*)?";
+
               /** Returns null if the message is not a payment to you. */
               public static Payment parse(String message, List<String> patterns) {
                   String text = message.replaceAll("§.", "").trim();
-                  for (String template : patterns) {
+                  List<String> all = new ArrayList<>(patterns);
+                  all.addAll(BUILT_IN);
+                  for (String template : all) {
                       // Anchored at the start so another player can't fake a payment by typing it in chat.
-                      String regex = "^" + Pattern.quote(template)
+                      String regex = "^" + PREFIX + Pattern.quote(template)
                               .replace("{name}", "\\E" + NAME + "\\Q")
                               .replace("{amount}", "\\E" + AMOUNT + "\\Q");
                       try {
@@ -417,17 +455,19 @@ jobs:
           cat > 'src/main/java/com/sixbell/toppayer/TopPayer.java' <<'END_OF_FILE'
           package com.sixbell.toppayer;
 
+          import com.mojang.blaze3d.platform.InputConstants;
           import net.fabricmc.api.ClientModInitializer;
-          import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
-          import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
           import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
           import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
           import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+          import net.minecraft.client.KeyMapping;
           import net.minecraft.resources.Identifier;
+          import org.lwjgl.glfw.GLFW;
 
           public class TopPayer implements ClientModInitializer {
               public static Config config;
-              private static boolean openScreen;
+              public static KeyMapping openKey;
 
               @Override
               public void onInitializeClient() {
@@ -447,20 +487,24 @@ jobs:
                       }
                   });
 
-                  // Opened on the next tick, otherwise closing the chat would close the screen too.
-                  ClientCommandRegistrationCallback.EVENT.register((dispatcher, access) ->
-                          dispatcher.register(ClientCommandManager.literal("toppayer").executes(ctx -> {
-                              openScreen = true;
-                              return 1;
-                          })));
+                  // Default key is O. Change it in Options > Controls > Key Binds.
+                  openKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+                          "key.toppayer.open", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_O,
+                          KeyMapping.Category.register(Identifier.fromNamespaceAndPath("toppayer", "main"))));
                   ClientTickEvents.END_CLIENT_TICK.register(client -> {
                       config.expire();
-                      if (openScreen) {
-                          openScreen = false;
-                          client.setScreen(new ConfigScreen());
+                      while (openKey.consumeClick()) {
+                          if (client.screen == null) client.setScreen(new ConfigScreen());
                       }
                   });
               }
+          }
+          END_OF_FILE
+          mkdir -p "$(dirname 'src/main/resources/assets/toppayer/lang/en_us.json')"
+          cat > 'src/main/resources/assets/toppayer/lang/en_us.json' <<'END_OF_FILE'
+          {
+            "key.toppayer.open": "Open Top Payer settings",
+            "key.category.toppayer.main": "Top Payer"
           }
           END_OF_FILE
           mkdir -p "$(dirname 'src/main/resources/fabric.mod.json')"
