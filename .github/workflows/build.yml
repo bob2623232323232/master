@@ -91,17 +91,31 @@ jobs:
                       "You have received {amount} from {name}",
                       "You received {amount} from {name}"));
 
+              /** Seconds the top payer stays before it resets. 0 = never. */
+              public int showSeconds = 0;
+              /** When the current top payer's timer started. */
+              public long topSince = 0;
+
               public String topName = "";
               public double topAmount = 0;
               public Map<String, Double> totals = new HashMap<>();
 
+              public void expire() {
+                  if (showSeconds > 0 && !topName.isEmpty()
+                          && System.currentTimeMillis() - topSince >= showSeconds * 1000L) {
+                      reset();
+                  }
+              }
+
               public void record(PaymentParser.Payment p) {
+                  expire();
                   double value = p.amount();
                   if (addUp) value = totals.merge(p.name(), p.amount(), Double::sum);
                   // The current leader paying again updates their number; anyone else must beat it.
                   if (value > topAmount) {
                       topName = p.name();
                       topAmount = value;
+                      topSince = System.currentTimeMillis();
                   }
                   save();
               }
@@ -180,8 +194,13 @@ jobs:
                       config.reset();
                       rebuildWidgets();
                   });
-                  add("Reset top payer", mid - 102, y + 120, 100, config::reset);
-                  add("Done", mid + 2, y + 120, 100, this::onClose);
+                  add("Reset after: " + time(config.showSeconds), mid - 102, y + 120, 204, () -> {
+                      config.showSeconds = nextTime(config.showSeconds);
+                      config.topSince = System.currentTimeMillis();
+                      rebuildWidgets();
+                  });
+                  add("Reset top payer", mid - 102, y + 144, 100, config::reset);
+                  add("Done", mid + 2, y + 144, 100, this::onClose);
               }
 
               private void add(String label, int x, int y, int w, Runnable action) {
@@ -191,6 +210,22 @@ jobs:
 
               private static String onOff(boolean value) {
                   return value ? "On" : "Off";
+              }
+
+              private static final int[] TIMES = {0, 30, 60, 300, 600, 1800, 3600};
+
+              private static int nextTime(int current) {
+                  for (int t : TIMES) {
+                      if (t > current) return t;
+                  }
+                  return 0;
+              }
+
+              private static String time(int seconds) {
+                  if (seconds <= 0) return "Never";
+                  if (seconds % 3600 == 0) return seconds / 3600 + "h";
+                  if (seconds % 60 == 0) return seconds / 60 + "m";
+                  return seconds + "s";
               }
 
               private void place(double x, double y) {
@@ -419,6 +454,7 @@ jobs:
                               return 1;
                           })));
                   ClientTickEvents.END_CLIENT_TICK.register(client -> {
+                      config.expire();
                       if (openScreen) {
                           openScreen = false;
                           client.setScreen(new ConfigScreen());
