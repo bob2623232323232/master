@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "toppayer",
+  "version": "${version}",
+  "name": "Top Payer",
+  "description": "Shows who paid you the most, with their head.",
+  "authors": ["sixbell"],
+  "environment": "client",
+  "entrypoints": { "client": ["com.sixbell.toppayer.TopPayer"] },
+  "depends": {
+    "fabricloader": ">=0.18.0",
+    "minecraft": "1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
